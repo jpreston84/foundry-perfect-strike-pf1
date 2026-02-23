@@ -1,0 +1,11 @@
+{
+  "jpreston-perfect-strike-pf1e.checkboxLabel": "Use Perfect Strike",
+  "jpreston-perfect-strike-pf1e.checkboxHint": "Roll multiple d20s and keep the highest for this attack",
+  "jpreston-perfect-strike-pf1e.modeTwo": "2d20 keep highest",
+  "jpreston-perfect-strike-pf1e.modeThree": "3d20 keep highest",
+  "jpreston-perfect-strike-pf1e.usesRemaining": "{remaining} uses left today",
+  "jpreston-perfect-strike-pf1e.usesUnlimited": "unlimited uses",
+  "jpreston-perfect-strike-pf1e.chatTag": "[Perfect Strike: {count}d20 keep highest]",
+  "jpreston-perfect-strike-pf1e.oncePerRound": "{actor} has already used Perfect Strike this round.",
+  "jpreston-perfect-strike-pf1e.noUsesLeft": "{actor} has no Perfect Strike uses remaining today."
+}
