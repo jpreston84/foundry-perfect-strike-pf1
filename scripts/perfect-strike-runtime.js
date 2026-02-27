@@ -101,6 +101,12 @@ function findActorAndItem(args = []) {
     if (arg.documentName === "Actor" || arg instanceof Actor) actor ??= arg;
     if (arg.documentName === "Item" || arg instanceof Item) item ??= arg;
 
+    // PF1 action objects are class instances (not plain objects) and often carry actor/item directly.
+    if (typeof arg === "object") {
+      actor ??= arg.actor ?? arg.actionUse?.actor ?? arg.action?.actor ?? null;
+      item ??= arg.item ?? arg.actionUse?.item ?? arg.action?.item ?? null;
+    }
+
     if (!isPlainObject(arg)) continue;
 
     actor ??= arg.actor ?? arg.attacker ?? arg.subject?.actor ?? null;
