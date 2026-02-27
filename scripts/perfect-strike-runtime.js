@@ -10,6 +10,7 @@ import {
 // Module namespace used in form fields and i18n keys.
 const MODULE_ID = "jpreston-perfect-strike-pf1e";
 const CHECKBOX_FIELD = "perfect-strike";
+const ACTION_LOCK_MS = 3000;
 // Per-user ephemeral state for a single attack flow.
 const USER_FLOW = new Map();
 // Temporary live diagnostics for client-side render gating.
@@ -151,6 +152,25 @@ function addPerfectStrikeZeroPart(parts) {
   parts.push(marker);
 }
 
+// PF1 pre-attack hook rollData payload (3rd arg).
+function findRollDataObject(args = []) {
+  const candidate = args?.[2];
+  return isPlainObject(candidate) ? candidate : null;
+}
+
+// Formula that visibly rolls multiple d20 and keeps highest.
+function getPerfectStrikeD20Formula(mode) {
+  return Number(mode) >= 3 ? "3d20kh" : "2d20kh";
+}
+
+// Detects PF1 critical confirmation roll phase in pre-attack hook payload.
+function isCriticalConfirmationAttack(args = []) {
+  const parts = findPartsArray(args) ?? [];
+  const changes = Array.isArray(args?.[5]) ? args[5] : [];
+  if (changes.some((c) => c?.target === "critConfirm")) return true;
+  return parts.some((part) => /critical confirmation|critical/i.test(String(part ?? "")));
+}
+
 // Returns true only when any argument explicitly sets skipDialog=true.
 function hasExplicitSkipDialog(args = []) {
   for (const arg of args) {
@@ -228,7 +248,7 @@ function buildUserState({ actor, item, feat, mode, pendingDialog, options = {} }
     armed: Boolean(options?.[MODULE_ID]?.enabled ?? options?.[CHECKBOX_FIELD] ?? inheritedArmed),
     armedAt: nowMs(),
     consumedForAttack: false,
-    confirmDie: null,
+    lockUntil: 0,
   };
 }
 
@@ -281,25 +301,18 @@ function getCheckboxElement(rootElement) {
   return rootElement?.querySelector(`input[name="${CHECKBOX_FIELD}"]`);
 }
 
-// PF1 attack dialog check override field.
-function getCheckOverrideInput(rootElement) {
-  return rootElement?.querySelector('input[name="d20"]') ?? null;
+// Rolls one d20 synchronously using Foundry RNG.
+function rollD20Once() {
+  const rng = CONFIG?.Dice?.randomUniform;
+  const n = typeof rng === "function" ? rng() : Math.random();
+  return Math.min(20, Math.max(1, Math.floor(n * 20) + 1));
 }
 
-// Formula used in PF1 "Check Override" when Perfect Strike is enabled.
-function getPerfectStrikeFormula(mode) {
-  return Number(mode) >= 3 ? "3d20kh" : "2d20kh";
-}
-
-function syncCheckOverrideField(rootElement, state, checked) {
-  const input = getCheckOverrideInput(rootElement);
-  if (!input || !state) return;
-  const formula = getPerfectStrikeFormula(state.mode);
-  if (checked) {
-    input.value = formula;
-    return;
-  }
-  if (String(input.value ?? "").trim() === formula) input.value = "";
+// Executes 2d20/3d20 Perfect Strike roll set and returns sorted outcomes.
+function buildPerfectStrikeRolls(mode) {
+  const count = Number(mode) >= 3 ? 3 : 2;
+  const rolls = Array.from({ length: count }, () => rollD20Once()).sort((a, b) => b - a);
+  return { attack: rolls[0], all: rolls };
 }
 
 // Builds localized display strings for checkbox UI.
@@ -371,6 +384,7 @@ export async function handlePreAttackRoll(...args) {
   const { actor, item } = findActorAndItem(args);
   const options = findOptionsObject(args) ?? {};
   const parts = findPartsArray(args);
+  const rollData = findRollDataObject(args);
   if (!actor || !item) {
     debugToast(null, "preAttack: actor/item missing");
     return;
@@ -390,6 +404,18 @@ export async function handlePreAttackRoll(...args) {
     return;
   }
 
+  const existing = getUserState();
+  if (
+    existing?.consumedForAttack &&
+    existing.actorId === actor.id &&
+    existing.itemId === item.id &&
+    nowMs() < Number(existing.lockUntil ?? 0)
+  ) {
+    // One-shot behavior: ignore iterative attacks and crit confirmation within same action burst.
+    if (rollData) delete rollData.d20;
+    return;
+  }
+
   const state = buildUserState({
     actor,
     item,
@@ -398,8 +424,7 @@ export async function handlePreAttackRoll(...args) {
     pendingDialog: !hasExplicitSkipDialog(args),
     options,
   });
-  // If already armed, consume one use and add chat marker.
-  // Roll behavior itself is driven by the dialog "Check Override" formula field.
+  // Apply one-shot static roll on the first normal attack only.
   if (state.armed) {
     if (state.dailyRemaining <= 0) {
       debugToast(null, "preAttack: no uses left");
@@ -408,19 +433,26 @@ export async function handlePreAttackRoll(...args) {
       return;
     }
 
+    if (isCriticalConfirmationAttack(args)) {
+      if (rollData) delete rollData.d20;
+      return;
+    }
+
+    if (rollData) rollData.d20 = getPerfectStrikeD20Formula(state.mode);
     appendPerfectStrikeFlavor(options, state.mode);
     addPerfectStrikeZeroPart(parts);
 
     state.consumedForAttack = true;
-    state.confirmDie = null;
+    state.lockUntil = nowMs() + ACTION_LOCK_MS;
     setUserState(state);
-    debugToast(null, `preAttack: override formula active mode=${state.mode}`);
+    debugToast(null, `preAttack: d20=${rollData?.d20 ?? "n/a"} mode=${state.mode}`);
 
     // Best-effort consume in sync hook context.
     void consumeFeatUse(feat);
     return;
   }
 
+  if (rollData) delete rollData.d20;
   setUserState(state);
   debugToast(null, `preAttack: state set actor=${actor.id} item=${item.id} pending=${state.pendingDialog} armed=${state.armed}`);
 }
@@ -486,10 +518,7 @@ export async function handleRenderDialog(app, html) {
       live.armed = Boolean(checkboxInput.checked);
       live.armedAt = nowMs();
       setUserState(live);
-      syncCheckOverrideField(root, live, checkboxInput.checked);
     });
-    // Initialize check override from current checkbox state.
-    syncCheckOverrideField(root, state, checkboxInput.checked);
   }
   target.append(checkboxLabel);
 
@@ -522,7 +551,9 @@ export async function handlePreD20Roll(...args) {
 // Clears ephemeral attack flow state after PF1 attack resolution event.
 export function handleAttackRollFinished() {
   const state = getUserState();
-  if (!state?.consumedForAttack) return;
+  if (!state) return;
+  // Keep one-shot lock state long enough to cover iterative/confirm rolls.
+  if (state.consumedForAttack && nowMs() < Number(state.lockUntil ?? 0)) return;
   clearUserState();
 }
 
