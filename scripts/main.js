@@ -1,8 +1,6 @@
 // Runtime behavior handlers for Perfect Strike.
 import {
-  handleActorRest,
   handleAttackRollFinished,
-  handlePartyRest,
   handlePreAttackRoll,
   handlePreD20Roll,
   handleRenderDialog,
@@ -70,12 +68,5 @@ Hooks.once("ready", () => {
     handleAttackRollFinished();
   });
 
-  // Best-effort daily reset integration from PF1e rest hooks.
-  Hooks.on("pf1ActorRest", (actor) => {
-    void handleActorRest(actor);
-  });
-  Hooks.on("pf1PartyRest", () => {
-    void handlePartyRest();
-  });
 });
 

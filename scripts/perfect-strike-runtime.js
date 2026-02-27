@@ -2,13 +2,9 @@
 import { getPerfectStrikeEligibility } from "./eligibility.js";
 // Feat-usage helpers provide charge consumption and per-round guardrails.
 import {
-  canUseInCurrentRound,
-  clearExpiredRoundUsage,
   consumeFeatUse,
   getPerfectStrikeFeat,
   getRemainingFeatUses,
-  markUsedInCurrentRound,
-  refreshFeatDailyUses,
 } from "./feat-usage.js";
 
 // Module namespace used in form fields and i18n keys.
@@ -16,8 +12,6 @@ const MODULE_ID = "jpreston-perfect-strike-pf1e";
 const CHECKBOX_FIELD = "perfect-strike";
 // Per-user ephemeral state for a single attack flow.
 const USER_FLOW = new Map();
-// Safety timeout to avoid stale armed state affecting later rolls.
-const ARMED_MS = 30_000;
 // Temporary live diagnostics for client-side render gating.
 const DEBUG_TOASTS = true;
 const DEBUG_TOAST_COOLDOWN_MS = 1500;
@@ -32,6 +26,10 @@ function nowMs() {
 function debugToast(app, message) {
   if (!DEBUG_TOASTS) return;
   if (!ui.notifications) return;
+  if (!app) {
+    ui.notifications.info(`${MODULE_ID} debug | ${message}`);
+    return;
+  }
   const appKey = String(app?.id ?? app?.appId ?? app?.constructor?.name ?? "unknown");
   const now = nowMs();
   const lastAt = DEBUG_LAST_TOAST_AT.get(appKey) ?? 0;
@@ -121,7 +119,36 @@ function findOptionsObject(args = []) {
       return arg;
     }
   }
+  // PF1 often passes pre-d20 hook payload as (roll, options) where options is a plain object
+  // without the heuristic keys above (for example only containing "critical").
+  for (let i = args.length - 1; i >= 0; i -= 1) {
+    const arg = args[i];
+    if (!isPlainObject(arg)) continue;
+    if ("documentName" in arg) continue;
+    return arg;
+  }
   return null;
+}
+
+// Finds the mutable attack-roll parts array from PF1 pre-attack hook args.
+function findPartsArray(args = []) {
+  // PF1 pre-attack hook signature: (action, config, rollData, rollOptions, parts, changes)
+  // Targeting index 4 avoids ambiguity with other arrays in the payload.
+  if (Array.isArray(args?.[4])) return args[4];
+
+  for (const arg of args) {
+    if (!Array.isArray(arg)) continue;
+    if (arg.length > 0 && arg.every((entry) => typeof entry === "string")) return arg;
+  }
+  return null;
+}
+
+// Adds a no-op tagged part so chat/tooltip shows Perfect Strike explicitly.
+function addPerfectStrikeZeroPart(parts) {
+  if (!Array.isArray(parts)) return;
+  const marker = "0[Perfect Strike]";
+  if (parts.includes(marker)) return;
+  parts.push(marker);
 }
 
 // Returns true only when any argument explicitly sets skipDialog=true.
@@ -184,6 +211,13 @@ function findActorAndItemFromDialog(app, rootElement) {
 
 // Constructs per-user flow state from validated actor/item/feat context.
 function buildUserState({ actor, item, feat, mode, pendingDialog, options = {} }) {
+  const previous = getUserState();
+  const sameFlow =
+    previous &&
+    previous.actorId === actor.id &&
+    (!previous.itemId || !item?.id || previous.itemId === item.id);
+  const inheritedArmed = sameFlow ? Boolean(previous.armed) : false;
+
   return {
     actorId: actor.id,
     itemId: item?.id ?? null,
@@ -191,7 +225,7 @@ function buildUserState({ actor, item, feat, mode, pendingDialog, options = {} }
     mode,
     dailyRemaining: getRemainingFeatUses(feat),
     pendingDialog: Boolean(pendingDialog),
-    armed: Boolean(options?.[MODULE_ID]?.enabled ?? options?.[CHECKBOX_FIELD]),
+    armed: Boolean(options?.[MODULE_ID]?.enabled ?? options?.[CHECKBOX_FIELD] ?? inheritedArmed),
     armedAt: nowMs(),
     consumedForAttack: false,
     confirmDie: null,
@@ -247,6 +281,27 @@ function getCheckboxElement(rootElement) {
   return rootElement?.querySelector(`input[name="${CHECKBOX_FIELD}"]`);
 }
 
+// PF1 attack dialog check override field.
+function getCheckOverrideInput(rootElement) {
+  return rootElement?.querySelector('input[name="d20"]') ?? null;
+}
+
+// Formula used in PF1 "Check Override" when Perfect Strike is enabled.
+function getPerfectStrikeFormula(mode) {
+  return Number(mode) >= 3 ? "3d20kh" : "2d20kh";
+}
+
+function syncCheckOverrideField(rootElement, state, checked) {
+  const input = getCheckOverrideInput(rootElement);
+  if (!input || !state) return;
+  const formula = getPerfectStrikeFormula(state.mode);
+  if (checked) {
+    input.value = formula;
+    return;
+  }
+  if (String(input.value ?? "").trim() === formula) input.value = "";
+}
+
 // Builds localized display strings for checkbox UI.
 function getTemplateDataForState(state) {
   const modeLabel = game.i18n.localize(state.mode >= 3 ? `${MODULE_ID}.modeThree` : `${MODULE_ID}.modeTwo`);
@@ -263,7 +318,11 @@ function getTemplateDataForState(state) {
 
 // Builds checkbox row in PF1 flags style.
 function buildCheckboxElement(state) {
-  const tplData = getTemplateDataForState(state);
+  const remaining = Math.max(0, Number(state?.dailyRemaining ?? 0));
+  const hasUses = !Number.isFinite(state?.dailyRemaining) || remaining > 0;
+  const checkboxText = Number.isFinite(state?.dailyRemaining)
+    ? `Perfect Strike (${remaining} left)`
+    : "Perfect Strike";
   const label = document.createElement("label");
   label.className = "checkbox perfect-strike-checkbox";
 
@@ -271,14 +330,10 @@ function buildCheckboxElement(state) {
   input.type = "checkbox";
   input.className = "flag";
   input.name = CHECKBOX_FIELD;
-  input.checked = Boolean(state?.armed);
+  input.checked = hasUses && Boolean(state?.armed);
+  input.disabled = !hasUses;
   label.append(input);
-  label.append(document.createTextNode(` ${tplData.checkboxLabel}`));
-
-  const notes = document.createElement("span");
-  notes.className = "notes perfect-strike-notes";
-  notes.textContent = `${tplData.checkboxHint} (${tplData.modeLabel}; ${tplData.usesLeft})`;
-  label.append(notes);
+  label.append(document.createTextNode(` ${checkboxText}`));
 
   return label;
 }
@@ -295,32 +350,6 @@ function armIfChecked(rootElement, userId = game.user.id) {
   setUserState(state, userId);
 }
 
-// Heuristic for spotting critical confirmation d20 roll phase.
-function looksLikeCriticalConfirmation(args = [], options = {}) {
-  const haystacks = [options.flavor];
-  for (const arg of args) {
-    if (isPlainObject(arg)) haystacks.push(arg.flavor, arg.label, arg.type, arg?.subject?.type, arg?.subject?.name);
-  }
-  return haystacks.some((v) => /confirm|critical/i.test(String(v ?? "")));
-}
-
-// Rolls one d20 immediately and returns numeric total.
-function rollD20Once() {
-  const roll = new Roll("1d20").evaluateSync();
-  return Number(roll.total) || 1;
-}
-
-// Executes 2d20/3d20 Perfect Strike roll set and returns sorted outcomes.
-function buildPerfectStrikeRolls(mode) {
-  const count = Number(mode) >= 3 ? 3 : 2;
-  const rolls = Array.from({ length: count }, () => rollD20Once()).sort((a, b) => b - a);
-  return {
-    attack: rolls[0],
-    confirmCandidate: rolls[1] ?? null,
-    all: rolls,
-  };
-}
-
 // Appends user-visible chat flavor tag indicating Perfect Strike roll mode.
 function appendPerfectStrikeFlavor(options, mode) {
   const label = game.i18n.format(`${MODULE_ID}.chatTag`, { count: mode >= 3 ? 3 : 2 });
@@ -332,21 +361,6 @@ function notify(key, data) {
   ui.notifications?.warn(game.i18n.format(`${MODULE_ID}.${key}`, data));
 }
 
-// Validates that cached state still matches current actor/item and is not stale.
-function isStateForRoll(state, actor, item) {
-  if (!state) return false;
-  if (!state.armed) return false;
-  if (!actor) return false;
-  if (state.actorId !== actor.id) return false;
-  if (state.itemId && item?.id && state.itemId !== item.id) {
-    // Dialog-selected weapon may be unavailable; allow if current roll weapon is still eligible.
-    const eligibility = getPerfectStrikeEligibility(actor, item);
-    if (!eligibility.eligibleWeapon) return false;
-  }
-  if (nowMs() - state.armedAt > ARMED_MS) return false;
-  return true;
-}
-
 /**
  * PF1 pre-attack hook:
  * - validates eligibility
@@ -356,18 +370,22 @@ function isStateForRoll(state, actor, item) {
 export async function handlePreAttackRoll(...args) {
   const { actor, item } = findActorAndItem(args);
   const options = findOptionsObject(args) ?? {};
-  if (!actor || !item) return;
+  const parts = findPartsArray(args);
+  if (!actor || !item) {
+    debugToast(null, "preAttack: actor/item missing");
+    return;
+  }
 
-  // Keep round map clean each time we begin attack flow.
-  clearExpiredRoundUsage();
   const eligibility = getPerfectStrikeEligibility(actor, item);
   if (!eligibility.eligible) {
+    debugToast(null, `preAttack: eligible=false hasFeature=${eligibility.hasFeature} weapon=${eligibility.eligibleWeapon}`);
     clearUserState();
     return;
   }
 
   const feat = getPerfectStrikeFeat(actor);
   if (!feat) {
+    debugToast(null, "preAttack: feat missing");
     clearUserState();
     return;
   }
@@ -380,7 +398,31 @@ export async function handlePreAttackRoll(...args) {
     pendingDialog: !hasExplicitSkipDialog(args),
     options,
   });
+  // If already armed, consume one use and add chat marker.
+  // Roll behavior itself is driven by the dialog "Check Override" formula field.
+  if (state.armed) {
+    if (state.dailyRemaining <= 0) {
+      debugToast(null, "preAttack: no uses left");
+      notify("noUsesLeft", { actor: actor.name });
+      clearUserState();
+      return;
+    }
+
+    appendPerfectStrikeFlavor(options, state.mode);
+    addPerfectStrikeZeroPart(parts);
+
+    state.consumedForAttack = true;
+    state.confirmDie = null;
+    setUserState(state);
+    debugToast(null, `preAttack: override formula active mode=${state.mode}`);
+
+    // Best-effort consume in sync hook context.
+    void consumeFeatUse(feat);
+    return;
+  }
+
   setUserState(state);
+  debugToast(null, `preAttack: state set actor=${actor.id} item=${item.id} pending=${state.pendingDialog} armed=${state.armed}`);
 }
 
 /**
@@ -434,7 +476,22 @@ export async function handleRenderDialog(app, html) {
   const target = getInjectionTarget(root);
   if (!target || getCheckboxElement(root)) return;
 
-  target.append(buildCheckboxElement(state));
+  const checkboxLabel = buildCheckboxElement(state);
+  const checkboxInput = checkboxLabel.querySelector(`input[name="${CHECKBOX_FIELD}"]`);
+  if (checkboxInput) {
+    // Keep runtime state synced even if dialog buttons bypass native submit flow.
+    checkboxInput.addEventListener("change", () => {
+      const live = getUserState();
+      if (!live) return;
+      live.armed = Boolean(checkboxInput.checked);
+      live.armedAt = nowMs();
+      setUserState(live);
+      syncCheckOverrideField(root, live, checkboxInput.checked);
+    });
+    // Initialize check override from current checkbox state.
+    syncCheckOverrideField(root, state, checkboxInput.checked);
+  }
+  target.append(checkboxLabel);
 
   // Submit + button listeners capture final checkbox state before roll starts.
   const onSubmit = () => armIfChecked(root);
@@ -454,57 +511,13 @@ export async function handleRenderDialog(app, html) {
 
 /**
  * PF1 pre-d20 hook:
- * - consumes feat charge on first attack d20 phase
- * - injects static roll for best-of outcome
- * - optionally injects second-best die as crit confirmation
+ * currently unused for roll override; left as a debug probe.
  */
 export async function handlePreD20Roll(...args) {
-  const { actor, item } = findActorAndItem(args);
   const options = findOptionsObject(args);
-  if (!options) return;
-
-  const state = getUserState();
-  if (!isStateForRoll(state, actor, item)) return;
-
-  if (!state.consumedForAttack) {
-    // Enforce once-per-round usage independently from per-day feat charges.
-    if (!canUseInCurrentRound(actor)) {
-      notify("oncePerRound", { actor: actor.name });
-      clearUserState();
-      return;
-    }
-
-    // Resolve feat by ID first, then fallback by name for resilience.
-    const feat = actor?.items?.get?.(state.featId) ?? getPerfectStrikeFeat(actor);
-    const consumed = await consumeFeatUse(feat);
-    if (!consumed) {
-      notify("noUsesLeft", { actor: actor.name });
-      clearUserState();
-      return;
-    }
-
-    const rolls = buildPerfectStrikeRolls(state.mode);
-    const criticalThreshold = Number(options.critical ?? 20) || 20;
-
-    // Replace attack d20 with best rolled result.
-    options.staticRoll = rolls.attack;
-    appendPerfectStrikeFlavor(options, state.mode);
-
-    // Cache second-best die for potential critical confirmation phase.
-    state.consumedForAttack = true;
-    state.confirmDie = rolls.attack >= criticalThreshold ? rolls.confirmCandidate : null;
-    markUsedInCurrentRound(actor);
-    setUserState(state);
-    return;
-  }
-
-  // If PF1 signals confirm roll phase, inject cached confirmation die once.
-  if (state.confirmDie && looksLikeCriticalConfirmation(args, options)) {
-    options.staticRoll = state.confirmDie;
-    state.confirmDie = null;
-    setUserState(state);
-  }
+  debugToast(null, `preD20: fired options=${Boolean(options)}`);
 }
+
 
 // Clears ephemeral attack flow state after PF1 attack resolution event.
 export function handleAttackRollFinished() {
@@ -513,21 +526,3 @@ export function handleAttackRollFinished() {
   clearUserState();
 }
 
-// Resets one actor's Perfect Strike feat charges on rest.
-export async function handleActorRest(actor) {
-  if (!actor?.isOwner) return;
-  const feat = getPerfectStrikeFeat(actor);
-  await refreshFeatDailyUses(feat);
-}
-
-// Resets owned actors' Perfect Strike feat charges on party rest.
-export async function handlePartyRest() {
-  const actors = game.actors?.contents ?? [];
-  const ownedActors = actors.filter((a) => a.isOwner);
-  await Promise.all(
-    ownedActors.map(async (actor) => {
-      const feat = getPerfectStrikeFeat(actor);
-      await refreshFeatDailyUses(feat);
-    })
-  );
-}
