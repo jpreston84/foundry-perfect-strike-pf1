@@ -2,14 +2,15 @@
   "id": "jpreston-perfect-strike-pf1e",
   "title": "Perfect Strike (PF1e)",
   "description": "Adds a Perfect Strike toggle to PF1e attack dialogs with Zen Archer support.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "compatibility": {
     "minimum": "13",
     "verified": "13"
   },
   "authors": [
     {
-      "name": "Perfect Strike Contributors"
+      "name": "Jonathan Preston",
+      "email": "jpreston@jpreston.net"
     }
   ],
   "relationships": {
@@ -18,7 +19,7 @@
         "id": "pf1",
         "type": "system",
         "compatibility": {
-          "minimum": "13"
+          "minimum": "11.9"
         }
       }
     ]

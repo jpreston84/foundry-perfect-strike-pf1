@@ -13,14 +13,31 @@ import {
 
 // Module namespace used in form fields and i18n keys.
 const MODULE_ID = "jpreston-perfect-strike-pf1e";
+const CHECKBOX_FIELD = "perfect-strike";
 // Per-user ephemeral state for a single attack flow.
 const USER_FLOW = new Map();
 // Safety timeout to avoid stale armed state affecting later rolls.
 const ARMED_MS = 30_000;
+// Temporary live diagnostics for client-side render gating.
+const DEBUG_TOASTS = true;
+const DEBUG_TOAST_COOLDOWN_MS = 1500;
+const DEBUG_LAST_TOAST_AT = new Map();
 
 // Millisecond clock helper for state timestamps.
 function nowMs() {
   return Date.now();
+}
+
+// Emits throttled UI debug toasts to trace render-gate decisions.
+function debugToast(app, message) {
+  if (!DEBUG_TOASTS) return;
+  if (!ui.notifications) return;
+  const appKey = String(app?.id ?? app?.appId ?? app?.constructor?.name ?? "unknown");
+  const now = nowMs();
+  const lastAt = DEBUG_LAST_TOAST_AT.get(appKey) ?? 0;
+  if (now - lastAt < DEBUG_TOAST_COOLDOWN_MS) return;
+  DEBUG_LAST_TOAST_AT.set(appKey, now);
+  ui.notifications.info(`${MODULE_ID} debug | ${message}`);
 }
 
 // Lowercase normalizer for fuzzy string matching.
@@ -37,7 +54,37 @@ function isPlainObject(value) {
 function unwrapHtml(html) {
   if (!html) return null;
   if (html instanceof HTMLElement) return html;
+  if (typeof html?.querySelector === "function") return html;
   if (html[0] instanceof HTMLElement) return html[0];
+  if (typeof html?.[0]?.querySelector === "function") return html[0];
+  return null;
+}
+
+// Finds dialog root element from either render hook html or app internals.
+function resolveDialogRoot(app, html) {
+  return (
+    unwrapHtml(html) ??
+    unwrapHtml(app?.element) ??
+    unwrapHtml(app?.form) ??
+    unwrapHtml(app?.window?.content) ??
+    null
+  );
+}
+
+// Recursively scans unknown hook payloads for a matching Foundry document.
+function findDocumentDeep(value, documentName, seen = new WeakSet()) {
+  if (!value || typeof value !== "object") return null;
+  if (seen.has(value)) return null;
+  seen.add(value);
+
+  if (value.documentName === documentName) return value;
+  const ctorName = value?.constructor?.name;
+  if (ctorName === documentName) return value;
+
+  for (const child of Object.values(value)) {
+    const found = findDocumentDeep(child, documentName, seen);
+    if (found) return found;
+  }
   return null;
 }
 
@@ -59,6 +106,8 @@ function findActorAndItem(args = []) {
 
     actor ??= arg.actor ?? arg.attacker ?? arg.subject?.actor ?? null;
     item ??= arg.item ?? arg.attack?.item ?? arg.subject?.item ?? null;
+    actor ??= findDocumentDeep(arg, "Actor");
+    item ??= findDocumentDeep(arg, "Item");
   }
 
   return { actor, item };
@@ -73,6 +122,80 @@ function findOptionsObject(args = []) {
     }
   }
   return null;
+}
+
+// Returns true only when any argument explicitly sets skipDialog=true.
+function hasExplicitSkipDialog(args = []) {
+  for (const arg of args) {
+    if (!isPlainObject(arg)) continue;
+    if (arg.skipDialog === true) return true;
+  }
+  return false;
+}
+
+// Attempts to map selected weapon fields in dialog forms back to actor items.
+function findDialogSelectedItem(actor, rootElement) {
+  if (!actor || !rootElement) return null;
+  const selector = [
+    'select[name*="attack"]',
+    'select[name*="weapon"]',
+    'input[name*="attack"]',
+    'input[name*="weapon"]',
+  ].join(", ");
+  const field = rootElement.querySelector(selector);
+  const value = String(field?.value ?? "").trim();
+  if (!value) return null;
+
+  const items = actor?.items?.contents ?? actor?.items ?? [];
+  return (
+    actor?.items?.get?.(value) ??
+    items.find((item) => item?.id === value) ??
+    items.find((item) => normalize(item?.name) === normalize(value)) ??
+    null
+  );
+}
+
+// Picks any actor-owned weapon currently eligible for Perfect Strike.
+function findAnyEligibleWeapon(actor) {
+  if (!actor) return null;
+  const items = actor?.items?.contents ?? actor?.items ?? [];
+  for (const item of items) {
+    if (item?.type !== "weapon") continue;
+    if (getPerfectStrikeEligibility(actor, item).eligibleWeapon) return item;
+  }
+  return null;
+}
+
+// Best-effort actor/item inference from dialog app payload when pre-attack hook data is unavailable.
+function findActorAndItemFromDialog(app, rootElement) {
+  // ActionDialog exposes actor/item via class getters; prefer those explicitly.
+  const actor =
+    app?.actor ??
+    app?.actionUse?.actor ??
+    app?.action?.actor ??
+    findDocumentDeep(app, "Actor") ??
+    game.user?.character ??
+    null;
+  let item = app?.item ?? app?.actionUse?.item ?? app?.action?.item ?? findDocumentDeep(app, "Item");
+  item ??= findDialogSelectedItem(actor, rootElement);
+  item ??= findAnyEligibleWeapon(actor);
+  return { actor, item };
+}
+
+// Constructs per-user flow state from validated actor/item/feat context.
+function buildUserState({ actor, item, feat, mode, pendingDialog, options = {} }) {
+  return {
+    actorId: actor.id,
+    itemId: item?.id ?? null,
+    featId: feat.id,
+    mode,
+    dailyRemaining: getRemainingFeatUses(feat),
+    pendingDialog: Boolean(pendingDialog),
+    armed: Boolean(options?.[MODULE_ID]?.enabled ?? options?.[CHECKBOX_FIELD]),
+    armedAt: nowMs(),
+    consumedForAttack: false,
+    confirmDie: null,
+  };
 }
 
 // Retrieves current per-user attack flow state.
@@ -103,9 +226,25 @@ function dialogHasForm(rootElement) {
   return Boolean(rootElement?.querySelector("form"));
 }
 
+// PF1 attack options live in the stacked ".flags" group.
+function getFlagsGroup(rootElement) {
+  return rootElement?.querySelector(".form-group.stacked.flags") ?? null;
+}
+
+// Finds a safe location to inject checkbox UI for mixed dialog layouts.
+function getInjectionTarget(rootElement) {
+  return (
+    getFlagsGroup(rootElement) ??
+    rootElement?.querySelector("form") ??
+    rootElement?.querySelector(".dialog-content") ??
+    rootElement ??
+    null
+  );
+}
+
 // Locates the module checkbox if already injected.
 function getCheckboxElement(rootElement) {
-  return rootElement?.querySelector(`input[name="${MODULE_ID}.enabled"]`);
+  return rootElement?.querySelector(`input[name="${CHECKBOX_FIELD}"]`);
 }
 
 // Builds localized display strings for checkbox UI.
@@ -122,21 +261,26 @@ function getTemplateDataForState(state) {
   };
 }
 
-// Renders checkbox via template, with inline fallback for robustness.
-async function renderCheckboxHtml(state) {
+// Builds checkbox row in PF1 flags style.
+function buildCheckboxElement(state) {
   const tplData = getTemplateDataForState(state);
-  if (globalThis.renderTemplate) {
-    return renderTemplate("modules/jpreston-perfect-strike-pf1e/templates/perfect-strike-checkbox.hbs", tplData);
-  }
-  return `
-    <div class="form-group perfect-strike-fieldset">
-      <label>
-        <input type="checkbox" name="${MODULE_ID}.enabled" />
-        ${tplData.checkboxLabel}
-      </label>
-      <p class="notes">${tplData.checkboxHint} (${tplData.modeLabel}; ${tplData.usesLeft})</p>
-    </div>
-  `;
+  const label = document.createElement("label");
+  label.className = "checkbox perfect-strike-checkbox";
+
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.className = "flag";
+  input.name = CHECKBOX_FIELD;
+  input.checked = Boolean(state?.armed);
+  label.append(input);
+  label.append(document.createTextNode(` ${tplData.checkboxLabel}`));
+
+  const notes = document.createElement("span");
+  notes.className = "notes perfect-strike-notes";
+  notes.textContent = `${tplData.checkboxHint} (${tplData.modeLabel}; ${tplData.usesLeft})`;
+  label.append(notes);
+
+  return label;
 }
 
 // Captures user checkbox selection right before dialog closes/submits.
@@ -192,9 +336,13 @@ function notify(key, data) {
 function isStateForRoll(state, actor, item) {
   if (!state) return false;
   if (!state.armed) return false;
-  if (!actor || !item) return false;
+  if (!actor) return false;
   if (state.actorId !== actor.id) return false;
-  if (state.itemId !== item.id) return false;
+  if (state.itemId && item?.id && state.itemId !== item.id) {
+    // Dialog-selected weapon may be unavailable; allow if current roll weapon is still eligible.
+    const eligibility = getPerfectStrikeEligibility(actor, item);
+    if (!eligibility.eligibleWeapon) return false;
+  }
   if (nowMs() - state.armedAt > ARMED_MS) return false;
   return true;
 }
@@ -224,21 +372,14 @@ export async function handlePreAttackRoll(...args) {
     return;
   }
 
-  // Remaining feat uses shown to user in attack dialog checkbox notes.
-  const dailyRemaining = getRemainingFeatUses(feat);
-  const state = {
-    actorId: actor.id,
-    itemId: item.id,
-    featId: feat.id,
+  const state = buildUserState({
+    actor,
+    item,
+    feat,
     mode: eligibility.mode,
-    dailyRemaining,
-    pendingDialog: !options.skipDialog,
-    armed: Boolean(options?.[MODULE_ID]?.enabled),
-    armedAt: nowMs(),
-    consumedForAttack: false,
-    confirmDie: null,
-  };
-
+    pendingDialog: !hasExplicitSkipDialog(args),
+    options,
+  });
   setUserState(state);
 }
 
@@ -247,23 +388,58 @@ export async function handlePreAttackRoll(...args) {
  * injects Perfect Strike checkbox only for pending eligible attack flows.
  */
 export async function handleRenderDialog(app, html) {
-  const root = unwrapHtml(html);
-  if (!root) return;
-  if (!dialogHasForm(root) || !isLikelyAttackDialog(app, root)) return;
+  const root = resolveDialogRoot(app, html);
+  if (!root) {
+    debugToast(app, "render called, but root=false");
+    return;
+  }
 
-  const state = getUserState();
-  if (!state?.pendingDialog) return;
+  const flagsGroup = getFlagsGroup(root);
+  if (!flagsGroup) {
+    debugToast(app, "root=true, flags=false");
+    return;
+  }
 
-  const form = root.querySelector("form");
-  if (!form || getCheckboxElement(root)) return;
+  let state = getUserState();
+  let actor = null;
+  let item = null;
+  let eligibility = null;
+  let feat = null;
 
-  const container = document.createElement("div");
-  container.innerHTML = await renderCheckboxHtml(state);
-  form.append(container.firstElementChild);
+  if (!state?.pendingDialog) {
+    // Fallback: derive attack context directly from dialog payload.
+    ({ actor, item } = findActorAndItemFromDialog(app, root));
+    if (!actor || !item) return;
+    eligibility = getPerfectStrikeEligibility(actor, item);
+    if (!eligibility.eligible) return;
+    feat = getPerfectStrikeFeat(actor);
+    if (!feat) return;
+    state = buildUserState({
+      actor,
+      item,
+      feat,
+      mode: eligibility.mode,
+      pendingDialog: true,
+    });
+    setUserState(state);
+  }
+
+  debugToast(
+    app,
+    `root=true flags=true pending=${Boolean(state?.pendingDialog)} actor=${Boolean(actor)} item=${Boolean(
+      item
+    )} eligible=${Boolean(eligibility?.eligible)} feat=${Boolean(feat)}`
+  );
+
+  const target = getInjectionTarget(root);
+  if (!target || getCheckboxElement(root)) return;
+
+  target.append(buildCheckboxElement(state));
 
   // Submit + button listeners capture final checkbox state before roll starts.
   const onSubmit = () => armIfChecked(root);
-  form.addEventListener("submit", onSubmit, { once: true });
+  const form = root.querySelector("form");
+  if (form) form.addEventListener("submit", onSubmit, { once: true });
 
   root.querySelectorAll("button").forEach((btn) => {
     btn.addEventListener(

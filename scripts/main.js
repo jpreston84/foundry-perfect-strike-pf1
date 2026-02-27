@@ -42,6 +42,23 @@ Hooks.once("ready", () => {
   Hooks.on("renderDialog", (app, html) => {
     void handleRenderDialog(app, html);
   });
+  // Foundry/PF1 may use alternative dialog classes/hook names in some builds.
+  Hooks.on("renderDialogV2", (app, html) => {
+    void handleRenderDialog(app, html);
+  });
+  Hooks.on("renderActionDialog", (app, html) => {
+    void handleRenderDialog(app, html);
+  });
+  Hooks.on("renderAttackDialog", (app, html) => {
+    void handleRenderDialog(app, html);
+  });
+  // Broad render hooks catch PF1/Foundry variants that don't use dialog-specific hooks.
+  Hooks.on("renderApplication", (app, html) => {
+    void handleRenderDialog(app, html);
+  });
+  Hooks.on("renderApplicationV2", (app, html) => {
+    void handleRenderDialog(app, html);
+  });
 
   // Replace d20 results and consume feat charges when Perfect Strike is enabled.
   Hooks.on("pf1PreD20Roll", (...args) => {

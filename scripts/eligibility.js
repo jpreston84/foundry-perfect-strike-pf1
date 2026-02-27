@@ -3,6 +3,7 @@ import { getPerfectStrikeFeat } from "./feat-usage.js";
 
 // Fuzzy matcher for Zen Archer archetype detection in class/item text blobs.
 const ZEN_ARCHER_NAME = /zen archer/i;
+const MONK_CLASS_NAME = /\bmonk\b/i;
 
 // Baseline PF1 monk weapon names that are commonly represented by plain item name.
 const MONK_WEAPON_NAMES = new Set(["kama", "nunchaku", "quarterstaff", "sai", "siangham"]);
@@ -17,6 +18,14 @@ function getActorItems(actor) {
   return actor?.items?.contents ?? actor?.items ?? [];
 }
 
+// Collects mixed string/array/object values into a normalized text blob.
+function flattenToSearchText(value) {
+  if (value == null) return "";
+  if (Array.isArray(value)) return value.map((v) => flattenToSearchText(v)).join(" ");
+  if (typeof value === "object") return Object.values(value).map((v) => flattenToSearchText(v)).join(" ");
+  return normalize(value);
+}
+
 /**
  * Collect monk and non-monk class levels from PF1 class data.
  * This supports Zen Archer threshold checks for 3d20 mode.
@@ -29,7 +38,16 @@ export function getMonkAndNonMonkLevels(actor) {
   // Class keys can vary by actor data source, so check both key and class name.
   for (const [key, cls] of Object.entries(classes)) {
     const level = Number(cls?.level ?? cls?.levels ?? 0) || 0;
-    if (normalize(key) === "monk" || normalize(cls?.name) === "monk") monk += level;
+    if (MONK_CLASS_NAME.test(normalize(key)) || MONK_CLASS_NAME.test(normalize(cls?.name))) monk += level;
+    else nonMonk += level;
+  }
+
+  // Some PF1 actor data stores class levels primarily on class items.
+  for (const item of getActorItems(actor)) {
+    if (item?.type !== "class") continue;
+    const level = Number(item?.system?.levels ?? item?.system?.level ?? item?.system?.hd?.total ?? 0) || 0;
+    if (level <= 0) continue;
+    if (MONK_CLASS_NAME.test(normalize(item?.name))) monk += level;
     else nonMonk += level;
   }
 
@@ -50,18 +68,31 @@ export function hasZenArcher(actor) {
 
   const classes = actor?.system?.classes ?? {};
   for (const cls of Object.values(classes)) {
-    const archetypeText = [
+    const archetypeText = flattenToSearchText([
       cls?.archetype,
       cls?.archetypes,
       cls?.subtype,
       cls?.subtypes,
       cls?.notes,
       cls?.name,
-    ]
-      .flat()
-      .map((v) => normalize(v))
-      .join(" ");
+    ]);
     if (ZEN_ARCHER_NAME.test(archetypeText)) return true;
+  }
+
+  // PF1 often keeps archetype text on class items rather than actor.system.classes.
+  for (const item of getActorItems(actor)) {
+    if (item?.type !== "class") continue;
+    const classText = flattenToSearchText([
+      item?.name,
+      item?.system?.name,
+      item?.system?.archetype,
+      item?.system?.archetypes,
+      item?.system?.subtype,
+      item?.system?.subtypes,
+      item?.system?.notes,
+      item?.system?.description?.value,
+    ]);
+    if (ZEN_ARCHER_NAME.test(classText)) return true;
   }
   return false;
 }
