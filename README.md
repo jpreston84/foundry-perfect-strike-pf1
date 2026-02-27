@@ -2,6 +2,10 @@
 
 Foundry VTT module for Pathfinder 1e that adds a **Perfect Strike** checkbox to eligible attack dialogs and applies the feat's special attack roll behavior.
 
+## Screenshot
+
+![Perfect Strike attack dialog](docs/screenshot.png)
+
 ## Repository
 
 - GitHub: `https://github.com/jpreston84/foundry-perfect-strike-pf1`
