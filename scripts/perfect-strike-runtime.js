@@ -13,31 +13,13 @@ const CHECKBOX_FIELD = "perfect-strike";
 const ACTION_LOCK_MS = 3000;
 // Per-user ephemeral state for a single attack flow.
 const USER_FLOW = new Map();
-// Temporary live diagnostics for client-side render gating.
-const DEBUG_TOASTS = true;
-const DEBUG_TOAST_COOLDOWN_MS = 1500;
-const DEBUG_LAST_TOAST_AT = new Map();
 
 // Millisecond clock helper for state timestamps.
 function nowMs() {
   return Date.now();
 }
 
-// Emits throttled UI debug toasts to trace render-gate decisions.
-function debugToast(app, message) {
-  if (!DEBUG_TOASTS) return;
-  if (!ui.notifications) return;
-  if (!app) {
-    ui.notifications.info(`${MODULE_ID} debug | ${message}`);
-    return;
-  }
-  const appKey = String(app?.id ?? app?.appId ?? app?.constructor?.name ?? "unknown");
-  const now = nowMs();
-  const lastAt = DEBUG_LAST_TOAST_AT.get(appKey) ?? 0;
-  if (now - lastAt < DEBUG_TOAST_COOLDOWN_MS) return;
-  DEBUG_LAST_TOAST_AT.set(appKey, now);
-  ui.notifications.info(`${MODULE_ID} debug | ${message}`);
-}
+function debugToast(_app, _message) {}
 
 // Lowercase normalizer for fuzzy string matching.
 function normalize(value) {
@@ -150,14 +132,6 @@ function findPartsArray(args = []) {
   return null;
 }
 
-// Adds a no-op tagged part so chat/tooltip shows Perfect Strike explicitly.
-function addPerfectStrikeZeroPart(parts) {
-  if (!Array.isArray(parts)) return;
-  const marker = "0[Perfect Strike]";
-  if (parts.includes(marker)) return;
-  parts.push(marker);
-}
-
 // PF1 pre-attack hook rollData payload (3rd arg).
 function findRollDataObject(args = []) {
   const candidate = args?.[2];
@@ -166,7 +140,7 @@ function findRollDataObject(args = []) {
 
 // Formula that visibly rolls multiple d20 and keeps highest.
 function getPerfectStrikeD20Formula(mode) {
-  return Number(mode) >= 3 ? "3d20kh" : "2d20kh";
+  return Number(mode) >= 3 ? "3d20kh[Perfect Strike]" : "2d20kh[Perfect Strike]";
 }
 
 // Detects PF1 critical confirmation roll phase in pre-attack hook payload.
@@ -446,7 +420,6 @@ export async function handlePreAttackRoll(...args) {
 
     if (rollData) rollData.d20 = getPerfectStrikeD20Formula(state.mode);
     appendPerfectStrikeFlavor(options, state.mode);
-    addPerfectStrikeZeroPart(parts);
 
     state.consumedForAttack = true;
     state.lockUntil = nowMs() + ACTION_LOCK_MS;
